@@ -135,19 +135,34 @@ function clampProb(value: number): number {
   return Math.max(12, Math.min(88, Math.round(value)));
 }
 
-function rankNumbersForSide(
-  side: SideLabel,
-  scores: number[],
-  drawsNewestFirst: DrawRecord[],
-): {primary: number; backup: number; third: number} {
-  const candidates = side === SideLabel.BIG ? [5, 6, 7, 8, 9] : [0, 1, 2, 3, 4];
-  const n = drawsNewestFirst.length;
-  const lastNum = n > 0 ? drawsNewestFirst[0].number : -1;
+function deterministicPhase(issueNumber: string, digit: number, latestNum: number, prevNum: number): number {
+  let tail = 0;
+  for (let i = Math.max(0, issueNumber.length - 6); i < issueNumber.length; i++) {
+    tail = (tail * 31 + (issueNumber.charCodeAt(i) - 48)) % 997;
+  }
+  const hash = (tail * 17 + digit * 53 + latestNum * 29 + prevNum * 13) % 100;
+  return hash / 100; // 0.00 - 0.99
+}
 
-  // Compute gap & immediate repeat resistance + transition bonus
-  const smartScores = [...scores];
-  if (n > 0) {
-    for (const d of candidates) {
+function scoreCandidatesForSide(
+  candidates: number[],
+  baseScores: number[],
+  drawsNewestFirst: DrawRecord[],
+  issueNumber: string,
+): number[] {
+  const n = drawsNewestFirst.length;
+  const lastNum = n > 0 ? drawsNewestFirst[0].number : 0;
+  const prevNum = n > 1 ? drawsNewestFirst[1].number : lastNum;
+
+  const maxBase = Math.max(...candidates.map((d) => baseScores[d]), 1);
+  const minBase = Math.min(...candidates.map((d) => baseScores[d]), 0);
+  const spread = Math.max(0.5, maxBase - minBase);
+
+  return candidates.map((d) => {
+    // Normalize base engine score to 0..10 so no single drought metric locks forever
+    let score = ((baseScores[d] - minBase) / spread) * 6.0;
+
+    if (n > 0) {
       let gap = n;
       for (let i = 0; i < n; i++) {
         if (drawsNewestFirst[i].number === d) {
@@ -155,33 +170,58 @@ function rankNumbersForSide(
           break;
         }
       }
-      // Sweet-spot gap boost (digits absent 3-12 rounds get a smart lift)
-      if (gap >= 3 && gap <= 12) {
-        smartScores[d] += 0.9;
-      } else if (gap > 12) {
-        smartScores[d] += 1.25;
-      }
-      // Mild anti-repeat damping on the exact previous digit
-      if (d === lastNum) {
-        smartScores[d] *= 0.82;
+      // Smooth bell-curve gap bonus (sweet spot 3-8 draws; prevents permanent stuck drought lock)
+      if (gap >= 3 && gap <= 8) {
+        score += 1.4;
+      } else if (gap === 2 || gap === 9 || gap === 10) {
+        score += 0.6;
+      } else if (gap === 0) {
+        // Strong immediate repeat damping on the digit that just appeared
+        score -= 2.0;
+      } else if (gap > 10) {
+        // Gentle cap instead of runaway bonus so stuck cold digits don't repeat endlessly
+        score += 0.35;
       }
     }
-  }
+
+    // Dynamic period-aware tie-breaker so close candidates rotate cleanly every draw
+    const phase = deterministicPhase(issueNumber, d, lastNum, prevNum);
+    score += phase * 3.2;
+
+    return score;
+  });
+}
+
+function rankNumbersForSide(
+  side: SideLabel,
+  scores: number[],
+  drawsNewestFirst: DrawRecord[],
+  nextIssue: string,
+  prevPickedNums: Set<number> = new Set(),
+): {primary: number; backup: number; third: number} {
+  const candidates = side === SideLabel.BIG ? [5, 6, 7, 8, 9] : [0, 1, 2, 3, 4];
+  const scoredList = scoreCandidatesForSide(candidates, scores, drawsNewestFirst, nextIssue);
+
+  const smartScores: Record<number, number> = {};
+  candidates.forEach((d, idx) => {
+    let val = scoredList[idx];
+    // Apply cooldown penalty to digits picked in the immediately preceding prediction
+    if (prevPickedNums.has(d)) {
+      val -= 3.8;
+    }
+    smartScores[d] = val;
+  });
 
   const sorted = [...candidates].sort((a, b) => smartScores[b] - smartScores[a] || a - b);
   const primary = sorted[0];
 
-  // Smart partner selection: favor a distinct complementary digit (prefer different parity/color when close)
+  // Pick a distinct complementary partner favoring different color when competitive
   const primaryColor = getColorForNumber(primary).split(',')[0];
   let backup = sorted[1];
-  const closeThreshold = Math.max(0.35, (smartScores[primary] || 1) * 0.14);
   for (let i = 1; i < sorted.length; i++) {
     const candidate = sorted[i];
     const candColor = getColorForNumber(candidate).split(',')[0];
-    if (
-      candColor !== primaryColor &&
-      smartScores[sorted[1]] - smartScores[candidate] <= closeThreshold
-    ) {
+    if (candColor !== primaryColor && smartScores[sorted[1]] - smartScores[candidate] <= 1.2) {
       backup = candidate;
       break;
     }
@@ -455,7 +495,34 @@ export function generatePrediction(
   const {bigScore, numberScores, reasons} = computeRawScores(sliced, engineId, issueNumber);
   const predictedSide = bigScore >= 50 ? SideLabel.BIG : SideLabel.SMALL;
   const smallScore = 100 - bigScore;
-  const {primary, backup, third} = rankNumbersForSide(predictedSide, numberScores, sliced);
+
+  // Detect the previous 2 rounds' pairs so numbers stay varied even across B/S flips
+  const prevPickedNums = new Set<number>();
+  if (sliced.length >= 2) {
+    const prevDraws = sliced.slice(1);
+    const prevIssue = sliced[0].issueNumber;
+    const prevRes = computeRawScores(prevDraws, engineId, prevIssue);
+    const prevSide = prevRes.bigScore >= 50 ? SideLabel.BIG : SideLabel.SMALL;
+    const prevRanked = rankNumbersForSide(prevSide, prevRes.numberScores, prevDraws, prevIssue);
+    prevPickedNums.add(prevRanked.primary);
+    prevPickedNums.add(prevRanked.backup);
+  }
+  if (sliced.length >= 3) {
+    const prev2Draws = sliced.slice(2);
+    const prev2Issue = sliced[1].issueNumber;
+    const prev2Res = computeRawScores(prev2Draws, engineId, prev2Issue);
+    const prev2Side = prev2Res.bigScore >= 50 ? SideLabel.BIG : SideLabel.SMALL;
+    const prev2Ranked = rankNumbersForSide(prev2Side, prev2Res.numberScores, prev2Draws, prev2Issue);
+    prevPickedNums.add(prev2Ranked.primary);
+  }
+
+  const {primary, backup, third} = rankNumbersForSide(
+    predictedSide,
+    numberScores,
+    sliced,
+    issueNumber,
+    prevPickedNums,
+  );
   const confidence = Math.max(51, Math.min(89, Math.max(bigScore, smallScore)));
 
   return {
