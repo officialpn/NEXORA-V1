@@ -1,0 +1,6 @@
+{
+  "name": "NEXORA V1",
+  "description": "NEXORA V1 - Clean cartoon paper prediction app with smart dual-number selection and live history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
